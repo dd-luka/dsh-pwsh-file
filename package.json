@@ -1,7 +1,7 @@
 {
   "name": "dsh-pwsh-file",
   "version": "0.1.4",
-  "description": "DSH plugin: a pwsh_file tool that runs the script body as an actual .ps1 file — no command-line quoting layer, no ~32KB command-line limit, param() and using stay on line 1.",
+  "description": "DSH plugin: adds a pwsh_file tool that runs the script body as a verbatim .ps1 file — no escaping, no command-line length limit, param() / using stay on line 1, and one call replaces write + run + cleanup. Never escalates.",
   "type": "module",
   "scripts": {
     "test": "node test/index.test.mjs"
