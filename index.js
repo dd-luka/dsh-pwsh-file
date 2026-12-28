@@ -40,7 +40,7 @@ const DENIAL_PATTERN = /access to the path|access is denied|permission denied|op
  * 锚在行首并允许多行，否则脚本正文或日志里出现 “sandbox:” “windows-acl” 就会被当成没跑起来。
  */
 const SANDBOX_PREP_PATTERN =
-  /^(?:sandbox(?:-[a-z]+)?:|\[sandbox:|workspace grant failed|sandbox runner|windows-acl\b|SetNamedSecurityInfoW\b)/im
+  /^(?:sandbox(?:-[a-z]+)?:|\[sandbox:|sandbox mode |workspace grant failed|sandbox runner|windows-acl\b|SetNamedSecurityInfoW\b)/im
 
 /**
  * 沙箱标记保持与内置 `pwsh` 同形。宿主不是抄的：它从 @deepseek-ai/dsh-sandbox 引入 sandboxDenialMarker
@@ -51,9 +51,9 @@ const ACCESS_DENIED_MARKER = (mode) => `[sandbox: file access denied under ${mod
 const RUNNER_FAILED_MARKER = (mode) =>
   `[sandbox: the sandbox runner itself failed under ${mode} mode — the command did not run; this is a sandbox problem, not a command failure]`
 
-/** PowerShell 单引号字面量：内部的 ' 翻倍，绝不展开变量或通配。 */
+/** PowerShell 单引号字面量：ASCII 和弯单引号都翻倍，绝不展开变量或通配。 */
 function quote(value) {
-  return `'${String(value).split("'").join("''")}'`
+  return `'${String(value).replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&')}'`
 }
 
 function slugify(raw) {
@@ -288,8 +288,8 @@ export function apply(ctx) {
         mkdirSync(SCRIPT_ROOT, { recursive: true, mode: 0o700 })
         sweep(SCRIPT_ROOT)
         file = path.join(SCRIPT_ROOT, `${slugify(args.name)}-${stamp()}-${process.pid}.ps1`)
-        // BOM 让 Windows PowerShell 5.1 也按 UTF-8 解析；pwsh 7 忽略它。CRLF 让脚本可直接双击/手工跑。
-        const text = '\ufeff' + body.replace(/\r\n/g, '\n').replace(/\n/g, '\r\n')
+        // BOM 让 Windows PowerShell 5.1 也按 UTF-8 解析；pwsh 7 忽略它。正文换行不重写。
+        const text = '\ufeff' + body
         writeFileSync(file, text, 'utf8')
       } catch (error) {
         throw new Error(`pwsh_file: cannot write the script file under ${SCRIPT_ROOT}: ${error?.message ?? error}`)
@@ -315,7 +315,11 @@ export function apply(ctx) {
           throw error
         }
         const message = error?.message ?? String(error)
-        if (!SANDBOX_PREP_PATTERN.test(message)) {
+        const sandboxPrepFailed =
+          error?.name === 'SandboxUnavailableError' ||
+          error?.name === 'SandboxPreparationError' ||
+          SANDBOX_PREP_PATTERN.test(message)
+        if (!sandboxPrepFailed) {
           remove(file)
           throw new Error(`pwsh_file: the run failed: ${message}`)
         }

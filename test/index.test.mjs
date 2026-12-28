@@ -78,7 +78,7 @@ test('missing script reports how to pass the body when command was supplied', as
   )
 })
 
-test('happy path writes BOM/CRLF file, quotes arguments, and deletes the script without keep', async () => {
+test('happy path writes BOM file, quotes arguments, and deletes the script without keep', async () => {
   let spec
   const tool = buildTool({
     onExecute: async (received) => {
@@ -94,7 +94,20 @@ test('happy path writes BOM/CRLF file, quotes arguments, and deletes the script 
   assert.equal(existsSync(path), false)
 })
 
-test('keep: true preserves the UTF-8 BOM and CRLF script body', async () => {
+test('curly single quotes in arguments are doubled', async () => {
+  let spec
+  const tool = buildTool({
+    onExecute: async (received) => {
+      spec = received
+      return runResult()
+    },
+  })
+  const arg = 'a\u2018b\u2019c\u201ad\u201be'
+  await tool.execute({ script: 'param([string]$x) $x', arguments: [arg] }, sessionExec())
+  assert.ok(spec.command.includes("'a\u2018\u2018b\u2019\u2019c\u201a\u201ad\u201b\u201be'"))
+})
+
+test('keep: true preserves the UTF-8 BOM and script body verbatim', async () => {
   let file
   try {
     const tool = buildTool({
@@ -108,7 +121,7 @@ test('keep: true preserves the UTF-8 BOM and CRLF script body', async () => {
     const bytes = readFileSync(file)
     assert.deepEqual([...bytes.subarray(0, 3)], [0xef, 0xbb, 0xbf])
     const content = readFileSync(file, 'utf8')
-    assert.equal(content, '\ufeffparam([string]$x)\r\n"$x"\r\n')
+    assert.equal(content, '\ufeffparam([string]$x)\n"$x"\n')
   } finally {
     cleanup(file)
   }
@@ -136,6 +149,29 @@ test('sandbox preparation exception keeps the script and returns danger-full-acc
     assert.match(out.text, /The workspace-write file sandbox failed before the command could run: this plugin never escalates/)
     assert.match(out.text, /call the built-in `pwsh` tool with sandbox_permissions="danger-full-access"/)
     assert.ok(out.text.includes(spec.command))
+  } finally {
+    cleanup(file)
+  }
+})
+
+test('SandboxUnavailableError keeps the script and returns the retry command', async () => {
+  let file
+  try {
+    const tool = buildTool({
+      mode: 'workspace-write',
+      onExecute: async () => {
+        const error = new Error(
+          'sandbox mode "workspace-write" is requested but no sandbox backend is usable on this host; refusing to run the command unconfined.',
+        )
+        error.name = 'SandboxUnavailableError'
+        throw error
+      },
+    })
+    const out = await tool.execute({ script: 'Write-Output hi' }, sessionExec())
+    file = keptPath(out.text)
+    assert.ok(existsSync(file))
+    assert.match(out.text, /\[sandbox: the sandbox runner itself failed under workspace-write mode/)
+    assert.match(out.text, /call the built-in `pwsh` tool with sandbox_permissions="danger-full-access"/)
   } finally {
     cleanup(file)
   }
