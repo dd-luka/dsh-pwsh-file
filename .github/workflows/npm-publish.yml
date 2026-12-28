@@ -1,0 +1,52 @@
+name: Publish to npm
+
+# 触发方式二选一：
+#   1) 发 GitHub Release（推荐，带 changelog，发布的是 Release 对应的那个 tag）
+#   2) 手动 Run workflow，填要发的 tag（refs/tags/v0.1.1）
+#
+# npm 侧不需要存 token：用 Trusted Publishing（OIDC）。
+# 前提：npm 账号 → Access Tokens → "Publishing with GitHub Actions"
+#       新增一条待生效的记录，三处必须和本文件完全一致：
+#         Owner   : dd-luka
+#         Repository: dsh-pwsh-file
+#         Workflow filename: npm-publish.yml   ← 就是这个文件名，改了就对不上
+#         Tag/branch: v*                      ← Release 触发时 gitRef 是 refs/tags/vX.Y.Z
+#         Run environment: (留空)             ← 本 workflow 没有声明 environment，这里也必须留空
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '要发布的 tag，例如 refs/tags/v0.1.1'
+        required: true
+        default: 'refs/tags/v0.1.1'
+
+permissions:
+  contents: read
+  id-token: write # Trusted Publishing / provenance 必须
+
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22 # 自带 npm 11.x，支持 provenance / trusted publishing
+
+      - name: 核对包名与版本
+        run: |
+          node -e "const p=require('./package.json'); console.log(p.name, p.version, 'private=', !!p.private)"
+          npm --version
+
+      - name: Publish
+        run: npm publish --provenance
