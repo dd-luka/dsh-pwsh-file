@@ -1,8 +1,9 @@
 /**
  * pwsh_file — 把脚本原文写成 UTF-8 (BOM) 的 .ps1，再按「执行一个脚本文件」的方式跑。
  *
- * 为什么这样绕：内置 pwsh 工具走 `pwsh -Command "<编码前缀>命令"`，于是
- *   1) 脚本正文永远从第 2 行开始，`param()` / `using` 直接语法错误；
+ * 为什么这样绕：内置 pwsh 工具走 `pwsh -NoLogo -NoProfile -NonInteractive -Command "<编码前缀>命令"`
+ * （宿主 dsh-pwsh-local/src/index.ts:191），于是
+ *   1) 编码前缀用 `; ` 和正文第一条挤在同一行，`param()` / `using` / `#Requires` 不再是第一条语句，直接语法错误；
  *   2) 正文要穿过 JSON → PowerShell 命令行两层转义，反斜杠、`$`、引号全靠运气；
  *   3) 整条命令行受 Windows ~32KB 上限约束。
  * 这里正文只作为工具参数出现一次（时间线里可读），落盘后命令行里只剩一个路径。
@@ -20,7 +21,6 @@
 
 import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { randomUUID } from 'node:crypto'
 import path, { isAbsolute, resolve as resolvePath } from 'node:path'
 
 const SCRIPT_ROOT = path.join(tmpdir(), 'dsh-pwsh-file')
@@ -32,8 +32,24 @@ const SCRIPT_TTL_MS = 24 * 60 * 60 * 1000
 /** 拒绝后建议的目标模式：只往上走一级，够用即可，别动不动就 danger-full-access。 */
 const NEXT_WIDER_MODE = { 'read-only': 'workspace-write', 'workspace-write': 'danger-full-access' }
 
-/** 受限沙箱拦下写操作时的常见措辞（.NET/原生命令/中文环境都 covered）。 */
-const DENIAL_PATTERN = /access to the path|access is denied|permission denied|operation not permitted|\bEPERM\b|\[sandbox:|拒绝访问|访问被拒绝/i
+/** 受限沙箱拦下写操作时的常见措辞（.NET/原生命令/中文环境都 covered）。只用来扫 stderr，见 execute 末尾。 */
+const DENIAL_PATTERN = /access to the path|access is denied|permission denied|operation not permitted|\bEPERM\b|拒绝访问|访问被拒绝/i
+
+/**
+ * 沙箱准备/启动阶段抛出的异常（命令尚未运行）：保留脚本并回显重试命令。
+ * 锚在行首并允许多行，否则脚本正文或日志里出现 “sandbox:” “windows-acl” 就会被当成没跑起来。
+ */
+const SANDBOX_PREP_PATTERN =
+  /^(?:sandbox(?:-[a-z]+)?:|\[sandbox:|workspace grant failed|sandbox runner|windows-acl\b|SetNamedSecurityInfoW\b)/im
+
+/**
+ * 沙箱标记保持与内置 `pwsh` 同形。宿主不是抄的：它从 @deepseek-ai/dsh-sandbox 引入 sandboxDenialMarker
+ * （见 app.asar 内 dsh-tool-pwsh/src/render.ts:66、:129），本插件不引那个包，所以这里是照抄的字面量。
+ * 宿主改文案时这两句要同步，test/index.test.mjs 里有断言锁住它们。
+ */
+const ACCESS_DENIED_MARKER = (mode) => `[sandbox: file access denied under ${mode} mode]`
+const RUNNER_FAILED_MARKER = (mode) =>
+  `[sandbox: the sandbox runner itself failed under ${mode} mode — the command did not run; this is a sandbox problem, not a command failure]`
 
 /** PowerShell 单引号字面量：内部的 ' 翻倍，绝不展开变量或通配。 */
 function quote(value) {
@@ -48,13 +64,15 @@ function slugify(raw) {
   return cleaned.length > 0 ? cleaned : 'script'
 }
 
-/** 短且唯一：base36 时间（可比对先后）+ 4 位随机（同毫秒并发不撞名）。文件名只在结果里出现一次，越短越省。 */
+/** 短且唯一：base36 时间（可比对先后）+ 进程内自增（同毫秒并发也不撞名，不必赌随机）。文件名只在结果里出现一次，越短越省。 */
+let seq = 0
 function stamp() {
-  return `${Date.now().toString(36)}${randomUUID().replace(/-/g, '').slice(0, 4)}`
+  return `${Date.now().toString(36)}${(seq++).toString(36)}`
 }
 
 function streamText(stream) {
   if (stream === undefined || stream === null) return ''
+  if (typeof stream === 'string') return stream
   const text = typeof stream.text === 'string' ? stream.text : ''
   if (stream.truncated !== true) return text
   return `${text}\n[output truncated; full output: ${stream.spillPath ?? '(unavailable)'}]`
@@ -93,11 +111,18 @@ function sweep(root) {
  * 交给内置 `pwsh` 工具的 `sandbox_permissions` 走 DSH 官方的审批通道。
  * proven 表示执行器自己标了沙箱拒绝；否则只是看着像，措辞留余地，不下断言。
  */
-function handoff(file, command, sandbox, proven) {
-  const mode = typeof sandbox?.mode === 'string' && sandbox.mode.length > 0 ? sandbox.mode : undefined
-  const lead = proven
-    ? `Blocked by ${mode ? `the ${mode} file sandbox` : 'the session file sandbox'}: this plugin never escalates, so nothing wider was attempted.`
-    : 'This plugin never escalates. If the failure above is a blocked file access, the way out is:'
+function handoff(file, command, sandbox, proven, fallbackMode) {
+  const mode =
+    typeof sandbox?.mode === 'string' && sandbox.mode.length > 0
+      ? sandbox.mode
+      : typeof fallbackMode === 'string' && fallbackMode.length > 0
+        ? fallbackMode
+        : undefined
+  const lead = sandbox?.runnerFailed === true
+    ? `The ${mode ? `${mode} ` : ''}file sandbox failed before the command could run: this plugin never escalates, so nothing wider was attempted.`
+    : proven
+      ? `Blocked by ${mode ? `the ${mode} file sandbox` : 'the session file sandbox'}: this plugin never escalates, so nothing wider was attempted.`
+      : 'This plugin never escalates. If the failure above is a blocked file access, the way out is:'
   const target = NEXT_WIDER_MODE[mode ?? '']
   if (target === undefined) {
     return `${lead}\nNo wider file-sandbox mode is available to retry under; inspect the path and permissions. The script is kept at ${file}.`
@@ -126,11 +151,9 @@ function render(result, file, kept) {
   const markers = []
   const sandbox = result.sandbox
   if (sandbox?.runnerFailed === true) {
-    markers.push(
-      `[sandbox: the sandbox runner itself failed under ${sandbox.mode} mode — the command did not run; this is a sandbox problem, not a command failure]`,
-    )
+    markers.push(RUNNER_FAILED_MARKER(sandbox.mode))
   } else if (sandbox?.denied === true) {
-    markers.push(`[sandbox: file access denied under ${sandbox.mode} mode]`)
+    markers.push(ACCESS_DENIED_MARKER(sandbox.mode))
   }
   if (result.timedOut === true) markers.push(`[timed out after ${result.timeoutMs}ms]`)
   if (result.signal !== null && result.signal !== undefined) {
@@ -154,26 +177,24 @@ export function apply(ctx) {
   const workingDirectoryService = ctx.get('workingDirectory')
 
   const sessionCwd = (exec) => {
-    try {
-      const cwd = exec?.agent?.session?.header?.cwd
-      return typeof cwd === 'string' && cwd.length > 0 ? cwd : undefined
-    } catch {
-      return undefined
-    }
+    const cwd = exec?.agent?.session?.header?.cwd
+    return typeof cwd === 'string' && cwd.length > 0 ? cwd : undefined
   }
 
   ctx.tools.register({
     name: 'pwsh_file',
     description:
       'Run a PowerShell script saved verbatim as a UTF-8 `.ps1` file: no command-line quoting, no length limit, `param()` / `using` legal on line 1. ' +
-      'Prefer over `pwsh` for multi-line or quote-heavy scripts. Never escalates; on a file-sandbox denial the result returns the exact built-in `pwsh` retry command. ' +
-      'Result: stdout, `[stderr]`, status markers; a non-zero exit is a result, not an error.',
+      'Pass the script body in the `script` argument (not `command`). Prefer over `pwsh` for multi-line or quote-heavy scripts. ' +
+      'Never escalates; on a file-sandbox denial or sandbox preparation failure the result returns the exact built-in `pwsh` retry command. ' +
+      'Result: stdout, `[stderr]`, status markers; a non-zero exit is a result, not an error. ' +
+      'The exit code is the script\u2019s last native command (stricter than `pwsh`), and `timeoutMs` kills the run instead of promoting it to a background job.',
     parameters: {
       type: 'object',
       properties: {
         script: {
           type: 'string',
-          description: 'Script body, verbatim; no escaping needed.',
+          description: 'Required. Script body, verbatim; no escaping needed.',
         },
         arguments: {
           type: 'array',
@@ -222,7 +243,8 @@ export function apply(ctx) {
     async execute(args, exec) {
       const body = args?.script
       if (typeof body !== 'string' || body.trim().length === 0) {
-        throw new Error('pwsh_file: `script` must be a non-empty PowerShell body')
+        const hint = typeof args?.command === 'string' ? ' (got `command`; pass the PowerShell body in `script`)' : ''
+        throw new Error(`pwsh_file: \`script\` is required and must be a non-empty PowerShell body${hint}`)
       }
       const bytes = Buffer.byteLength(body, 'utf8')
       if (bytes > MAX_SCRIPT_BYTES) {
@@ -253,14 +275,17 @@ export function apply(ctx) {
         sessionWorkdir = sessionCwd(exec)
       }
       let workdir = typeof args.workdir === 'string' && args.workdir.length > 0 ? args.workdir : sessionWorkdir
-      if (workdir !== undefined && sessionWorkdir !== undefined && !isAbsolute(workdir)) {
-        workdir = resolvePath(sessionWorkdir, workdir)
+      if (typeof args.workdir === 'string' && args.workdir.length > 0 && !isAbsolute(args.workdir)) {
+        if (sessionWorkdir === undefined) {
+          throw new Error('pwsh_file: `workdir` must be an absolute path when the session has no working directory')
+        }
+        workdir = resolvePath(sessionWorkdir, args.workdir)
       }
       const dshEnv = ctx.shellEnv.collect(exec)
 
       let file
       try {
-        mkdirSync(SCRIPT_ROOT, { recursive: true })
+        mkdirSync(SCRIPT_ROOT, { recursive: true, mode: 0o700 })
         sweep(SCRIPT_ROOT)
         file = path.join(SCRIPT_ROOT, `${slugify(args.name)}-${stamp()}-${process.pid}.ps1`)
         // BOM 让 Windows PowerShell 5.1 也按 UTF-8 解析；pwsh 7 忽略它。CRLF 让脚本可直接双击/手工跑。
@@ -285,8 +310,32 @@ export function apply(ctx) {
         })
         result = await (await ctx.shell.execute(spec)).result()
       } catch (error) {
-        remove(file)
-        throw new Error(`pwsh_file: the run failed: ${error?.message ?? error}`)
+        if (error?.name === 'AbortError' || exec?.signal?.aborted === true) {
+          remove(file)
+          throw error
+        }
+        const message = error?.message ?? String(error)
+        if (!SANDBOX_PREP_PATTERN.test(message)) {
+          remove(file)
+          throw new Error(`pwsh_file: the run failed: ${message}`)
+        }
+        // 沙箱在命令运行前就失败（如 Windows ACL 授权失败）：保留脚本，走与拒绝相同的重试指引。
+        const sandbox = { mode: policy?.mode ?? shellDefaultMode, runnerFailed: true }
+        const text = render(
+          {
+            exitCode: 0,
+            signal: null,
+            timedOut: false,
+            aborted: false,
+            timeoutMs: timeoutMs ?? 0,
+            stdout: { text: '' },
+            stderr: { text: message },
+            sandbox,
+          },
+          file,
+          true,
+        )
+        return { text: `${text}\n${handoff(file, command, sandbox, false)}` }
       }
 
       if (result.aborted === true) {
@@ -299,12 +348,19 @@ export function apply(ctx) {
       const sandboxDenied = sandbox?.denied === true
       const runnerFailed = sandbox?.runnerFailed === true
       const crashed = result.exitCode !== 0 || (result.signal !== null && result.signal !== undefined) || result.timedOut === true
-      const looksDenied = DENIAL_PATTERN.test(`${streamText(result.stdout)}\n${streamText(result.stderr)}`)
+      // 只扫 stderr：实测受限沙箱的写拒绝是以 error record 落到 stderr 的（退出码还能是 0），
+      // 而 stdout 里出现这些措辞常常只是脚本自己在打印日志，据此建议提权是假警报。
+      const looksDenied = DENIAL_PATTERN.test(streamText(result.stderr))
       // 能照抄重跑的前提是文件还在：没干净跑完、或看着像被拦下，就留着（回收交给 sweep）。
-      const kept = args.keep === true || sandboxDenied || runnerFailed || crashed || looksDenied
+      const kept = args.keep === true || args.keep === 'true' || sandboxDenied || runnerFailed || crashed || looksDenied
       if (!kept) remove(file)
       const text = render(result, file, kept)
-      return { text: sandboxDenied || looksDenied ? `${text}\n${handoff(file, command, sandbox, sandboxDenied)}` : text }
+      return {
+        text:
+          sandboxDenied || looksDenied
+            ? `${text}\n${handoff(file, command, sandbox, sandboxDenied, policy?.mode ?? shellDefaultMode)}`
+            : text,
+      }
     },
   })
 }

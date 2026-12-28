@@ -49,6 +49,9 @@ jobs:
           npm install -g npm@11 # 保证 >= 11.5.1（Trusted Publishing 的最低要求）
           npm --version
 
+      - name: 跑单元测试
+        run: node test/index.test.mjs # 与 package.json 的 scripts.test 同一条命令，单进程不 spawn
+
       - name: Publish
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN || secrets.NPM }} # 仅首发用；之后删除该 secret

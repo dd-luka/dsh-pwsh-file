@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "PowerShell 脚本文件工具",
+    "title": "PowerShell 脚本文件化",
     "description": "增加 pwsh_file 工具：脚本原文先落成 UTF-8 的 .ps1 再按脚本文件执行，没有命令行转义层和长度上限，param() / using 也能待在第一行。",
     "detail": "docs/DETAIL.md"
   }
