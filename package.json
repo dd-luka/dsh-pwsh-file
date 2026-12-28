@@ -1,6 +1,6 @@
 {
   "name": "dsh-pwsh-file",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "DSH plugin: a pwsh_file tool that runs the script body as an actual .ps1 file — no command-line quoting layer, no ~32KB command-line limit, param() and using stay on line 1.",
   "type": "module",
   "exports": {

@@ -14,17 +14,17 @@
  * （实测：受限沙箱下的写拒绝多数只是脚本自己打出的一行 “Access to the path … is denied”，
  * 执行器并不会标 sandbox.denied，所以认标记之外再加一层措辞识别）。
  * 脚本在自己的文件里，`param()` 回到第 1 行，退出码用 `exit $LASTEXITCODE` 透传。
+ *
+ * 插件自包含：不读宿主机上的运行时记忆或 AGENTS.md，给模型的用法说明只放在工具描述里。
  */
 
 import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { randomUUID } from 'node:crypto'
-import path from 'node:path'
+import path, { isAbsolute, resolve as resolvePath } from 'node:path'
 
 const SCRIPT_ROOT = path.join(tmpdir(), 'dsh-pwsh-file')
 const MAX_SCRIPT_BYTES = 4 * 1024 * 1024
-const DEFAULT_TIMEOUT_MS = 300000
-const MAX_TIMEOUT_MS = 1800000
 
 /** 被沙箱拒时脚本要留着照抄，所以每次落盘前顺带清掉隔天没用的残留。 */
 const SCRIPT_TTL_MS = 24 * 60 * 60 * 1000
@@ -95,10 +95,13 @@ function sweep(root) {
  */
 function handoff(file, command, sandbox, proven) {
   const mode = typeof sandbox?.mode === 'string' && sandbox.mode.length > 0 ? sandbox.mode : undefined
-  const target = NEXT_WIDER_MODE[mode ?? ''] ?? 'workspace-write'
   const lead = proven
     ? `Blocked by ${mode ? `the ${mode} file sandbox` : 'the session file sandbox'}: this plugin never escalates, so nothing wider was attempted.`
     : 'This plugin never escalates. If the failure above is a blocked file access, the way out is:'
+  const target = NEXT_WIDER_MODE[mode ?? '']
+  if (target === undefined) {
+    return `${lead}\nNo wider file-sandbox mode is available to retry under; inspect the path and permissions. The script is kept at ${file}.`
+  }
   return (
     `${lead}\n` +
     `To retry outside the sandbox, call the built-in \`pwsh\` tool with sandbox_permissions="${target}" and a one-sentence justification, running exactly this command (${file} is kept):\n` +
@@ -108,8 +111,7 @@ function handoff(file, command, sandbox, proven) {
 
 /**
  * 内置 pwsh 工具同一套结果词汇：stdout、[stderr] 段、然后是状态标记。
- * 脚本路径行按需给：保留时必给（用户要拿它去重跑），跑坏时也给（要照它读脚本）；
- * 干净成功且文件已删，路径没用处，就不花这份 token。
+ * 脚本路径行只在文件真的保留时给（用户要拿它去重跑或读脚本）；干净成功或文件已删就不占 token。
  */
 function render(result, file, kept) {
   const out = streamText(result.stdout)
@@ -136,7 +138,7 @@ function render(result, file, kept) {
   } else if (result.exitCode !== 0) {
     markers.push(`[exit code: ${result.exitCode}]`)
   }
-  const head = kept ? `[script: ${file} — kept]` : markers.length > 0 || err.length > 0 ? `[script: ${file}]` : ''
+  const head = kept ? `[script: ${file} — kept]` : ''
   return [head, body, ...markers].filter((line) => line !== '').join('\n')
 }
 
@@ -144,7 +146,11 @@ export const name = 'dsh-pwsh-file'
 export const inject = ['tools', 'shell', 'shellEnv']
 
 export function apply(ctx) {
+  const shellDefaultMode = ctx.shell.sandboxMode
   const sandboxPolicyService = ctx.get('sandboxPolicy')
+  if (shellDefaultMode !== undefined && sandboxPolicyService === undefined) {
+    throw new Error('dsh-pwsh-file: the shell executor is sandboxed but ctx.sandboxPolicy is missing')
+  }
   const workingDirectoryService = ctx.get('workingDirectory')
 
   const sessionCwd = (exec) => {
@@ -159,31 +165,36 @@ export function apply(ctx) {
   ctx.tools.register({
     name: 'pwsh_file',
     description:
-      'Run a PowerShell script exactly as written: the body is saved verbatim as a UTF-8 `.ps1` file and executed as that file, so there is no command-line quoting layer, no length limit, and `param()` / `using` on line 1 are legal. ' +
-      'Use it over `pwsh` for multi-line or quote-heavy work; pass data in `arguments`, not in the body. ' +
-      'It never escalates: on a blocked file access, or any run that did not finish cleanly, the `.ps1` is kept and the result carries the exact command to retry with the built-in `pwsh` tool. ' +
-      'Result: stdout, a `[stderr]` section, then status markers; a non-zero exit is a result, not an error.',
+      'Run a PowerShell script saved verbatim as a UTF-8 `.ps1` file: no command-line quoting, no length limit, `param()` / `using` legal on line 1. ' +
+      'Prefer over `pwsh` for multi-line or quote-heavy scripts. Never escalates; on a file-sandbox denial the result returns the exact built-in `pwsh` retry command. ' +
+      'Result: stdout, `[stderr]`, status markers; a non-zero exit is a result, not an error.',
     parameters: {
       type: 'object',
       properties: {
         script: {
           type: 'string',
-          description: 'Script body, verbatim — newlines, quotes, `$`, backslashes and non-ASCII paths need no escaping.',
+          description: 'Script body, verbatim; no escaping needed.',
         },
         arguments: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Positional args, read as `$args` or a `param()` line. One element is one argument, never re-parsed.',
+          description: 'Positional args; one element per argument, never re-parsed.',
         },
         name: {
           type: 'string',
-          description: 'ASCII slug for the script filename (max 48 chars).',
+          description: 'ASCII filename slug (max 48 chars).',
         },
-        workdir: { type: 'string', description: 'Run directory. Default: the session workspace.' },
-        timeoutMs: { type: 'number', description: 'Kill the run after N ms. Default 300000, max 1800000.' },
+        workdir: {
+          type: 'string',
+          description: 'Run directory; default session workspace, relative to it.',
+        },
+        timeoutMs: {
+          type: 'number',
+          description: 'Milliseconds; shell executor default/cap applies.',
+        },
         keep: {
           type: 'boolean',
-          description: 'Leave the `.ps1` on disk to inspect or re-run it. Default false (deleted).',
+          description: 'Keep the `.ps1` file. Default false.',
         },
       },
       required: ['script'],
@@ -198,7 +209,6 @@ export function apply(ctx) {
       },
       render: (_args, value) => [{ type: 'text', text: value.text }],
     },
-    timeoutMs: DEFAULT_TIMEOUT_MS,
     presentCall: (args) => {
       const script = typeof args?.script === 'string' ? args.script : ''
       return {
@@ -222,10 +232,31 @@ export function apply(ctx) {
       for (const item of extra) {
         if (typeof item !== 'string') throw new Error('pwsh_file: every element of `arguments` must be a string')
       }
-      const timeoutMs =
-        typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs) && args.timeoutMs > 0
-          ? Math.min(Math.floor(args.timeoutMs), MAX_TIMEOUT_MS)
-          : DEFAULT_TIMEOUT_MS
+      const timeoutMs = args.timeoutMs
+      if (timeoutMs !== undefined && (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0)) {
+        throw new Error(`pwsh_file: invalid timeoutMs: expected a positive number, got ${JSON.stringify(timeoutMs)}`)
+      }
+
+      const policy = sandboxPolicyService?.resolve({
+        ...(exec?.agent === undefined ? {} : { session: exec.agent.session }),
+        ...(exec?.parent === undefined ? {} : { parent: exec.parent.token }),
+      })
+
+      let sessionWorkdir
+      if (workingDirectoryService !== undefined && exec?.agent !== undefined) {
+        try {
+          sessionWorkdir = await workingDirectoryService.ensure(exec.agent, exec.signal)
+        } catch {
+          sessionWorkdir = sessionCwd(exec)
+        }
+      } else {
+        sessionWorkdir = sessionCwd(exec)
+      }
+      let workdir = typeof args.workdir === 'string' && args.workdir.length > 0 ? args.workdir : sessionWorkdir
+      if (workdir !== undefined && sessionWorkdir !== undefined && !isAbsolute(workdir)) {
+        workdir = resolvePath(sessionWorkdir, workdir)
+      }
+      const dshEnv = ctx.shellEnv.collect(exec)
 
       let file
       try {
@@ -242,43 +273,14 @@ export function apply(ctx) {
       const call = `& ${quote(file)}${extra.length > 0 ? ' ' + extra.map(quote).join(' ') : ''}`
       const command = `${call}; if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }`
 
-      let policy
-      try {
-        if (sandboxPolicyService !== undefined) {
-          policy = sandboxPolicyService.resolve({
-            ...(exec?.agent === undefined ? {} : { session: exec.agent.session }),
-            ...(exec?.parent === undefined ? {} : { parent: exec.parent.token }),
-          })
-        }
-      } catch {
-        policy = undefined
-      }
-
-      let workdir = typeof args.workdir === 'string' && args.workdir.length > 0 ? args.workdir : undefined
-      if (workdir === undefined && workingDirectoryService !== undefined && exec?.agent !== undefined) {
-        try {
-          workdir = await workingDirectoryService.ensure(exec.agent, exec.signal)
-        } catch {
-          workdir = sessionCwd(exec)
-        }
-      }
-      if (workdir === undefined) workdir = sessionCwd(exec)
-
-      let dshEnv
-      try {
-        dshEnv = ctx.shellEnv.collect(exec)
-      } catch {
-        dshEnv = undefined
-      }
-
       let result
       try {
         const spec = ctx.shell.resolve({
           command,
           ...(workdir !== undefined ? { workdir } : {}),
-          timeoutMs,
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
           signal: exec.signal,
-          ...(dshEnv !== undefined ? { dshEnv } : {}),
+          dshEnv,
           ...(policy !== undefined ? { sandboxPolicy: policy } : {}),
         })
         result = await (await ctx.shell.execute(spec)).result()
@@ -289,29 +291,20 @@ export function apply(ctx) {
 
       if (result.aborted === true) {
         remove(file)
-        throw new Error('pwsh_file: the call was cancelled')
+        const error = new Error('pwsh_file: the call was cancelled')
+        error.name = 'AbortError'
+        throw error
       }
       const sandbox = result.sandbox
-      // 执行器自己标出来的沙箱拒绝（含 runner 失败），和脚本里那行 “is denied” 都要认。
-      const denied = sandbox?.denied === true || sandbox?.runnerFailed === true
+      const sandboxDenied = sandbox?.denied === true
+      const runnerFailed = sandbox?.runnerFailed === true
       const crashed = result.exitCode !== 0 || (result.signal !== null && result.signal !== undefined) || result.timedOut === true
       const looksDenied = DENIAL_PATTERN.test(`${streamText(result.stdout)}\n${streamText(result.stderr)}`)
       // 能照抄重跑的前提是文件还在：没干净跑完、或看着像被拦下，就留着（回收交给 sweep）。
-      const kept = args.keep === true || denied || crashed || looksDenied
+      const kept = args.keep === true || sandboxDenied || runnerFailed || crashed || looksDenied
       if (!kept) remove(file)
       const text = render(result, file, kept)
-      return { text: denied || looksDenied ? `${text}\n${handoff(file, command, sandbox, denied)}` : text }
+      return { text: sandboxDenied || looksDenied ? `${text}\n${handoff(file, command, sandbox, sandboxDenied)}` : text }
     },
   })
-
-  const systemPrompt = ctx.get('systemPrompt')
-  if (systemPrompt !== undefined) {
-    systemPrompt.section({
-      name: 'pwsh-file',
-      order: 106,
-      text:
-        'Prefer `pwsh_file` for PowerShell: the body runs as a `.ps1` file, so escaping, length, `param()` / `using` are non-issues. Data goes in `arguments`, not the body. Short one-liners can still use `pwsh`. ' +
-        'It never escalates: on a blocked file access the kept `.ps1` and the exact command are returned, so retry them with the built-in `pwsh` tool and `sandbox_permissions`.',
-    })
-  }
 }
