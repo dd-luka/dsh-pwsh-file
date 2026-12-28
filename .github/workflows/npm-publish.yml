@@ -39,12 +39,14 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22 # 自带 npm 11.x，支持 provenance / trusted publishing
+          node-version: 24 # node 22 自带的 npm 10 不认 Trusted Publishing，必须 24
           registry-url: https://registry.npmjs.org/
 
       - name: 核对包名与版本
         run: |
           node -e "const p=require('./package.json'); console.log(p.name, p.version, 'private=', !!p.private)"
+          npm --version
+          npm install -g npm@11 # 保证 >= 11.5.1（Trusted Publishing 的最低要求）
           npm --version
 
       - name: Publish
