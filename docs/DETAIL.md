@@ -34,8 +34,8 @@ pwsh_file
 
 脚本路径行按需出现，干净成功不占上下文：
 
-- `keep: true` → 首行 `[script: <路径> — kept]`
-- 非零退出 / 超时 / 被信号结束 / 沙箱拒绝 / 有 stderr → 首行 `[script: <路径>]`（文件已删，给路径只为照着读输出）
+- `keep: true`，或写入被沙箱拒（含 runner 自身失败）→ 首行 `[script: <路径> — kept]`，文件留在原地
+- 非零退出 / 超时 / 被信号结束 / 有 stderr → 首行 `[script: <路径>]`（文件已删，给路径只为照着读输出）
 - 干净成功且文件已删 → 无路径行
 
 退出码非 0 是结果不是错误，模型自行判断后续。输出过长时给出 spill 文件路径。
@@ -44,6 +44,7 @@ pwsh_file
 
 - 脚本临时目录：`%TEMP%\dsh-pwsh-file\`；UTF-8 带 BOM，CRLF 换行。默认跑完删除，`keep: true` 保留。
 - 执行走内置 PowerShell 执行器：沙箱模式由会话策略决定，受限模式下写盘会被拒（结果里带 `[sandbox: ...]` 标记）。
-- 提权：`sandbox_permissions` + `justification` → `ctx.approval.request({agent, toolName, reason, displayReason, signal})`；返回 `allowed-once` 才算批准，随后 `sandboxPolicy.resolve({session, parent, mode})` 带上该 mode。`rejected` / `cancelled` / `unavailable` 一律照旧沙箱内跑，结果首行标 `[escalation <outcome>: running confined ...]`。宿主未暴露 approval 服务时给 `[escalation unavailable: ...]`。
-- 因此提权语义与内置 `pwsh` 一致：一次调用一次审批，不缓存、不扩散到后续调用。
+- 本插件不做提权：参数表里没有 `sandbox_permissions` / `justification`（`additionalProperties: false`，老写法会被 schema 校验直接拒掉，不会静默提权），一次调用也不弹审批。
+- 被拒时的出路在结果里给全：末两行说明当前沙箱模式与建议目标，随后一行就是本次执行的完整命令串（`& '<脚本路径>' …; if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }`），脚本文件保留。照它调用内置 `pwsh` 工具并带 `sandbox_permissions`（只比当前宽一级）+ `justification`，走本体那张官方审批卡片；语义与内置工具一致——一次调用一次审批，不缓存、不扩散到后续调用。
+- 保留下来的脚本靠下次调用清理：每次落盘前扫掉 `%TEMP%\dsh-pwsh-file\` 下超过 24 小时的 `.ps1`。
 - 单次脚本上限 4 MiB；超时默认 300 秒，可传 `timeoutMs`（最大 1800 秒）。

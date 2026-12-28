@@ -8,13 +8,13 @@
  * 这里正文只作为工具参数出现一次（时间线里可读），落盘后命令行里只剩一个路径。
  *
  * 执行仍复用 `ctx.shell`（内置 pwsh 执行器），因此沙箱强制、编码前缀、DSH_* 环境、
- * 超时/取消、输出截断与 spill 全部沿用官方行为。提权也不自己开洞：`sandbox_permissions`
- * 走宿主 `ctx.approval` 问用户一次，拿到 `allowed-once` 才把它作为已批准的 mode 传给
- * `sandboxPolicy.resolve`——与内置 pwsh 的提权完全同一条路。
+ * 超时/取消、输出截断与 spill 全部沿用官方行为。本插件不做提权：不接审批服务、不申请
+ * 更宽的沙箱，一律按会话策略跑。被沙箱拒了不静默失败：脚本保留在原地，结果里回显一条
+ * 与本次执行完全一致的命令，照抄给内置 `pwsh` 工具带 `sandbox_permissions` 重跑即可。
  * 脚本在自己的文件里，`param()` 回到第 1 行，退出码用 `exit $LASTEXITCODE` 透传。
  */
 
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
@@ -24,8 +24,11 @@ const MAX_SCRIPT_BYTES = 4 * 1024 * 1024
 const DEFAULT_TIMEOUT_MS = 300000
 const MAX_TIMEOUT_MS = 1800000
 
-/** 可申请的提权目标，与内置 pwsh 的 `sandbox_permissions` 同词表。read-only 不是提权，不接受。 */
-const ESCALATION_MODES = ['workspace-write', 'danger-full-access']
+/** 被沙箱拒时脚本要留着照抄，所以每次落盘前顺带清掉隔天没用的残留。 */
+const SCRIPT_TTL_MS = 24 * 60 * 60 * 1000
+
+/** 拒绝后建议的目标模式：只往上走一级，够用即可，别动不动就 danger-full-access。 */
+const NEXT_WIDER_MODE = { 'read-only': 'workspace-write', 'workspace-write': 'danger-full-access' }
 
 /** PowerShell 单引号字面量：内部的 ' 翻倍，绝不展开变量或通配。 */
 function quote(value) {
@@ -60,12 +63,46 @@ function remove(file) {
   }
 }
 
+/** 清理 SCRIPT_ROOT 下超过 TTL 的脚本；任何失败都不影响本次执行。 */
+function sweep(root) {
+  const cutoff = Date.now() - SCRIPT_TTL_MS
+  let names
+  try {
+    names = readdirSync(root)
+  } catch {
+    return
+  }
+  for (const entry of names) {
+    if (!entry.endsWith('.ps1')) continue
+    const file = path.join(root, entry)
+    try {
+      if (statSync(file).mtimeMs < cutoff) rmSync(file, { force: true })
+    } catch {
+      /* 读不动就跳过，交给系统回收临时目录 */
+    }
+  }
+}
+
+/**
+ * 沙箱拒绝后的出路：这里不弹审批，只把「怎么提权重跑」说明白——同一份脚本文件、同一条命令，
+ * 交给内置 `pwsh` 工具的 `sandbox_permissions` 走 DSH 官方的审批通道。
+ */
+function handoff(file, command, sandbox) {
+  const from = typeof sandbox?.mode === 'string' && sandbox.mode.length > 0 ? sandbox.mode : 'session'
+  const target = NEXT_WIDER_MODE[from] ?? 'workspace-write'
+  return (
+    `[no escalation: this plugin never asks for wider access — the run stayed confined under the ${from} file sandbox.]\n` +
+    `[to retry outside it, call the built-in \`pwsh\` tool with sandbox_permissions="${target}" and a one-sentence justification, using exactly this command (${file} is kept):]\n` +
+    command
+  )
+}
+
 /**
  * 内置 pwsh 工具同一套结果词汇：stdout、[stderr] 段、然后是状态标记。
  * 脚本路径行按需给：保留时必给（用户要拿它去重跑），跑坏时也给（要照它读脚本）；
  * 干净成功且文件已删，路径没用处，就不花这份 token。
  */
-function render(result, file, kept, note) {
+function render(result, file, kept) {
   const out = streamText(result.stdout)
   const err = streamText(result.stderr)
   let body = out
@@ -76,7 +113,6 @@ function render(result, file, kept, note) {
   if (body.length === 0) body = '(no output)'
 
   const markers = []
-  if (typeof note === 'string' && note.length > 0) markers.push(note)
   const sandbox = result.sandbox
   if (sandbox?.runnerFailed === true) {
     markers.push(
@@ -101,7 +137,6 @@ export const inject = ['tools', 'shell', 'shellEnv']
 export function apply(ctx) {
   const sandboxPolicyService = ctx.get('sandboxPolicy')
   const workingDirectoryService = ctx.get('workingDirectory')
-  const approvalService = ctx.get('approval')
 
   const sessionCwd = (exec) => {
     try {
@@ -112,48 +147,12 @@ export function apply(ctx) {
     }
   }
 
-  /**
-   * 申请提权：需要宿主暴露 approval 服务，且当前有开着的 turn（工具执行期必然有）。
-   * 返回 { mode } 表示已批准；否则返回要写进结果的那行说明。
-   */
-  const escalate = async (mode, justification, exec) => {
-    if (approvalService === undefined) {
-      return {
-        outcome: 'unavailable',
-        note: '[escalation unavailable: this DSH composition exposes no approval service; run this with the built-in pwsh tool and sandbox_permissions instead]',
-      }
-    }
-    const agent = exec?.agent
-    if (agent === undefined) {
-      return { outcome: 'unavailable', note: '[escalation unavailable: no agent attached to this execution]' }
-    }
-    let outcome
-    try {
-      outcome = await approvalService.request({
-        agent,
-        toolName: 'pwsh_file',
-        ...(exec?.callId === undefined ? {} : { callId: exec.callId }),
-        reason: `run the PowerShell script with ${mode} instead of the session sandbox${
-          justification === undefined ? '' : ` — ${justification}`
-        }`,
-        displayReason: {
-          en: `Run this script with ${mode}, outside the current file sandbox.`,
-          zh: `以 ${mode} 跑这个脚本，绕过当前文件沙箱。`,
-        },
-        ...(exec?.signal === undefined ? {} : { signal: exec.signal }),
-      })
-    } catch (error) {
-      return { outcome: 'error', note: `[escalation ask failed: ${error?.message ?? error}]` }
-    }
-    if (outcome === 'allowed-once') return { mode }
-    return { outcome, note: `[escalation ${outcome}: running confined under the session sandbox instead]` }
-  }
-
   ctx.tools.register({
     name: 'pwsh_file',
     description:
       'Run a PowerShell script exactly as written: the body is saved verbatim as a UTF-8 `.ps1` file and executed as that file, so there is no command-line quoting layer, no length limit, and `param()` / `using` on line 1 are legal. ' +
       'Use it over `pwsh` for multi-line or quote-heavy work; pass data in `arguments`, not in the body. ' +
+      'It never escalates: a run denied by the session file sandbox keeps the `.ps1` and returns the exact command to retry with the built-in `pwsh` tool. ' +
       'Result: stdout, a `[stderr]` section, then status markers; a non-zero exit is a result, not an error.',
     parameters: {
       type: 'object',
@@ -176,17 +175,6 @@ export function apply(ctx) {
         keep: {
           type: 'boolean',
           description: 'Leave the `.ps1` on disk to inspect or re-run it. Default false (deleted).',
-        },
-        sandbox_permissions: {
-          type: 'string',
-          enum: ESCALATION_MODES,
-          description:
-            'The narrowest wider file sandbox for THIS call, asked of the user through the approval service; use it for a one-shot retry of the exact operation the sandbox just denied. Without a grant the script runs confined, so never request it speculatively.',
-        },
-        justification: {
-          type: 'string',
-          description:
-            'Required with sandbox_permissions: one sentence for the user explaining why this exact script needs the wider access. Use the language of the user’s current request.',
         },
       },
       required: ['script'],
@@ -229,23 +217,11 @@ export function apply(ctx) {
         typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs) && args.timeoutMs > 0
           ? Math.min(Math.floor(args.timeoutMs), MAX_TIMEOUT_MS)
           : DEFAULT_TIMEOUT_MS
-      const requested = args.sandbox_permissions
-      if (requested !== undefined && !ESCALATION_MODES.includes(requested)) {
-        throw new Error(`pwsh_file: sandbox_permissions must be one of ${ESCALATION_MODES.join(', ')}`)
-      }
-      const justification =
-        typeof args.justification === 'string' && args.justification.trim().length > 0
-          ? args.justification.trim()
-          : undefined
-      if (requested !== undefined && justification === undefined) {
-        throw new Error(
-          'pwsh_file: `justification` is required with `sandbox_permissions` (the user sees it in the approval prompt)',
-        )
-      }
 
       let file
       try {
         mkdirSync(SCRIPT_ROOT, { recursive: true })
+        sweep(SCRIPT_ROOT)
         file = path.join(SCRIPT_ROOT, `${slugify(args.name)}-${stamp()}-${process.pid}.ps1`)
         // BOM 让 Windows PowerShell 5.1 也按 UTF-8 解析；pwsh 7 忽略它。CRLF 让脚本可直接双击/手工跑。
         const text = '\ufeff' + body.replace(/\r\n/g, '\n').replace(/\n/g, '\r\n')
@@ -257,21 +233,12 @@ export function apply(ctx) {
       const call = `& ${quote(file)}${extra.length > 0 ? ' ' + extra.map(quote).join(' ') : ''}`
       const command = `${call}; if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }`
 
-      let note
-      let approvedMode
-      if (requested !== undefined) {
-        const ask = await escalate(requested, justification, exec)
-        if (ask.mode !== undefined) approvedMode = ask.mode
-        else note = ask.note
-      }
-
       let policy
       try {
         if (sandboxPolicyService !== undefined) {
           policy = sandboxPolicyService.resolve({
             ...(exec?.agent === undefined ? {} : { session: exec.agent.session }),
             ...(exec?.parent === undefined ? {} : { parent: exec.parent.token }),
-            ...(approvedMode === undefined ? {} : { mode: approvedMode }),
           })
         }
       } catch {
@@ -315,9 +282,12 @@ export function apply(ctx) {
         remove(file)
         throw new Error('pwsh_file: the call was cancelled')
       }
-      const kept = args.keep === true
+      // 沙箱拒绝（含 runner 自身失败）时保留脚本：内置 pwsh 的提权重跑要靠这个文件。
+      const blocked = result.sandbox?.denied === true || result.sandbox?.runnerFailed === true
+      const kept = args.keep === true || blocked
       if (!kept) remove(file)
-      return { text: render(result, file, kept, note) }
+      const text = render(result, file, kept)
+      return { text: blocked ? `${text}\n${handoff(file, command, result.sandbox)}` : text }
     },
   })
 
@@ -328,7 +298,7 @@ export function apply(ctx) {
       order: 106,
       text:
         'Prefer `pwsh_file` for PowerShell: the body runs as a `.ps1` file, so escaping, length, `param()` / `using` are non-issues. Data goes in `arguments`, not the body. Short one-liners can still use `pwsh`. ' +
-        'It enforces the session sandbox too: `sandbox_permissions` + `justification` asks the user for wider access for that one call — pass it on the retry of an operation the sandbox just denied.',
+        'It never escalates: on a sandbox denial the kept `.ps1` and the exact command are returned so you can retry them with the built-in `pwsh` tool and `sandbox_permissions`.',
     })
   }
 }
