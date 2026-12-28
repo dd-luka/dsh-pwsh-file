@@ -23,6 +23,8 @@ DSH 插件：给模型加一个 `pwsh_file` 工具——脚本原文先落成 `.
 | `workdir` | 工作目录，默认取会话工作目录。 |
 | `timeoutMs` | 超时毫秒，默认 300000，上限 1800000。 |
 | `keep` | 跑完保留脚本文件（便于复查或手工重跑），默认删除。 |
+| `sandbox_permissions` | 本次调用申请更宽的文件沙箱（`workspace-write` / `danger-full-access`）：通过宿主 approval 服务问用户一次，批准才生效。 |
+| `justification` | 与 `sandbox_permissions` 配套，必填：给用户看的一句话理由。 |
 
 结果是 stdout、`[stderr]` 段、状态标记，词汇与内置 `pwsh` 工具一致。脚本路径按需给：`keep: true` 时给 `[script: <路径> — kept]`，跑坏了（非零退出、超时、信号、沙箱拒绝或有 stderr）也给路径好照着读文件；干净成功且文件已删就不占上下文。
 
@@ -41,5 +43,5 @@ GUI：**Plugins** > **Add plugin**，填 npm 包名或仓库地址；本地开�
 
 - 执行复用 `ctx.shell`（内置 PowerShell 执行器），沙箱强制、输出截断与 spill、取消与超时都沿用官方实现，插件不自建第二条绕过沙箱的通道。
 - 脚本写入 `%TEMP%\dsh-pwsh-file\`，UTF-8 带 BOM、CRLF；受限模式（workspace-write / read-only）只限制写入，读取照常，所以子进程能读到自己的脚本——已实测。
-- 提权路径不提供：执行走 `ctx.shell`，需要 danger-full-access 时改用内置 `pwsh` 的 `sandbox_permissions`。
+- 提权走的是官方那条路：`sandbox_permissions` + `justification` 调 `ctx.approval.request`，只有拿到 `allowed-once` 才把这个 mode 作为「已批准」传给 `ctx.sandboxPolicy.resolve`；被拒、被取消、无应答器（fail closed）时结果里标一行 `[escalation ...]`，脚本照旧在会话沙箱内执行。弹的是 DSH 自己的审批 UI，插件不放行任何东西。
 - 需要 `powershell.exe`（5.1）行为时，把 DSH 的 PowerShell 执行器指向它即可，本插件不额外指定可执行文件。

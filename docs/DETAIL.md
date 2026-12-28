@@ -43,5 +43,7 @@ pwsh_file
 ## 边界
 
 - 脚本临时目录：`%TEMP%\dsh-pwsh-file\`；UTF-8 带 BOM，CRLF 换行。默认跑完删除，`keep: true` 保留。
-- 执行走内置 PowerShell 执行器：沙箱模式由会话策略决定，受限模式下写盘仍会被拒（结果里带 `[sandbox: ...]` 标记）；本插件不提供提权参数。
+- 执行走内置 PowerShell 执行器：沙箱模式由会话策略决定，受限模式下写盘会被拒（结果里带 `[sandbox: ...]` 标记）。
+- 提权：`sandbox_permissions` + `justification` → `ctx.approval.request({agent, toolName, reason, displayReason, signal})`；返回 `allowed-once` 才算批准，随后 `sandboxPolicy.resolve({session, parent, mode})` 带上该 mode。`rejected` / `cancelled` / `unavailable` 一律照旧沙箱内跑，结果首行标 `[escalation <outcome>: running confined ...]`。宿主未暴露 approval 服务时给 `[escalation unavailable: ...]`。
+- 因此提权语义与内置 `pwsh` 一致：一次调用一次审批，不缓存、不扩散到后续调用。
 - 单次脚本上限 4 MiB；超时默认 300 秒，可传 `timeoutMs`（最大 1800 秒）。
