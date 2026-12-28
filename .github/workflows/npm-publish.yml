@@ -7,9 +7,9 @@ name: Publish to npm
 # 认证走 npm Trusted Publishing（OIDC），不需要长期 token。
 # 唯一例外是「包还不存在」的第一次：npm 的 Trusted Publisher 只能配在已存在的包上，
 # 所以首发要么本地 npm publish 一次，要么在仓库 Secrets 里临时放一个 NPM_TOKEN。
-# 下面的 env 就是这个临时通道：没有 NPM_TOKEN 这个 secret 时它是空字符串，
+# 下面的 env 就是这个临时通道：没有这个 secret 时它是空字符串，
 # setup-node 不会往 .npmrc 写 token，npm 自动回落到 OIDC。建好包、配好 Trusted Publisher 后，
-# 把这个 secret 删掉即可。
+# 把这个 secret 删掉即可。secret 名兼容 NPM_TOKEN 和 NPM 两种写法。
 on:
   release:
     types: [published]
@@ -51,5 +51,5 @@ jobs:
 
       - name: Publish
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }} # 仅首发用；之后删除该 secret
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN || secrets.NPM }} # 仅首发用；之后删除该 secret
         run: npm publish --provenance
