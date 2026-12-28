@@ -41,7 +41,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22 # 自带 npm 11.x，支持 provenance / trusted publishing
+          node-version: 24 # 必须 >=24：自带的 npm 才是 11.x，Trusted Publishing 需要 npm >= 11.5（node 22 只带 npm 10，直接 ENEEDAUTH）
 
       - name: 核对包名与版本
         run: |
