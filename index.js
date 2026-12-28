@@ -10,7 +10,9 @@
  * 执行仍复用 `ctx.shell`（内置 pwsh 执行器），因此沙箱强制、编码前缀、DSH_* 环境、
  * 超时/取消、输出截断与 spill 全部沿用官方行为。本插件不做提权：不接审批服务、不申请
  * 更宽的沙箱，一律按会话策略跑。被沙箱拒了不静默失败：脚本保留在原地，结果里回显一条
- * 与本次执行完全一致的命令，照抄给内置 `pwsh` 工具带 `sandbox_permissions` 重跑即可。
+ * 与本次执行完全一致的命令，照抄给内置 `pwsh` 工具带 `sandbox_permissions` 重跑即可
+ * （实测：受限沙箱下的写拒绝多数只是脚本自己打出的一行 “Access to the path … is denied”，
+ * 执行器并不会标 sandbox.denied，所以认标记之外再加一层措辞识别）。
  * 脚本在自己的文件里，`param()` 回到第 1 行，退出码用 `exit $LASTEXITCODE` 透传。
  */
 
@@ -29,6 +31,9 @@ const SCRIPT_TTL_MS = 24 * 60 * 60 * 1000
 
 /** 拒绝后建议的目标模式：只往上走一级，够用即可，别动不动就 danger-full-access。 */
 const NEXT_WIDER_MODE = { 'read-only': 'workspace-write', 'workspace-write': 'danger-full-access' }
+
+/** 受限沙箱拦下写操作时的常见措辞（.NET/原生命令/中文环境都 covered）。 */
+const DENIAL_PATTERN = /access to the path|access is denied|permission denied|operation not permitted|\bEPERM\b|\[sandbox:|拒绝访问|访问被拒绝/i
 
 /** PowerShell 单引号字面量：内部的 ' 翻倍，绝不展开变量或通配。 */
 function quote(value) {
@@ -86,13 +91,17 @@ function sweep(root) {
 /**
  * 沙箱拒绝后的出路：这里不弹审批，只把「怎么提权重跑」说明白——同一份脚本文件、同一条命令，
  * 交给内置 `pwsh` 工具的 `sandbox_permissions` 走 DSH 官方的审批通道。
+ * proven 表示执行器自己标了沙箱拒绝；否则只是看着像，措辞留余地，不下断言。
  */
-function handoff(file, command, sandbox) {
-  const from = typeof sandbox?.mode === 'string' && sandbox.mode.length > 0 ? sandbox.mode : 'session'
-  const target = NEXT_WIDER_MODE[from] ?? 'workspace-write'
+function handoff(file, command, sandbox, proven) {
+  const mode = typeof sandbox?.mode === 'string' && sandbox.mode.length > 0 ? sandbox.mode : undefined
+  const target = NEXT_WIDER_MODE[mode ?? ''] ?? 'workspace-write'
+  const lead = proven
+    ? `Blocked by ${mode ? `the ${mode} file sandbox` : 'the session file sandbox'}: this plugin never escalates, so nothing wider was attempted.`
+    : 'This plugin never escalates. If the failure above is a blocked file access, the way out is:'
   return (
-    `[no escalation: this plugin never asks for wider access — the run stayed confined under the ${from} file sandbox.]\n` +
-    `[to retry outside it, call the built-in \`pwsh\` tool with sandbox_permissions="${target}" and a one-sentence justification, using exactly this command (${file} is kept):]\n` +
+    `${lead}\n` +
+    `To retry outside the sandbox, call the built-in \`pwsh\` tool with sandbox_permissions="${target}" and a one-sentence justification, running exactly this command (${file} is kept):\n` +
     command
   )
 }
@@ -152,7 +161,7 @@ export function apply(ctx) {
     description:
       'Run a PowerShell script exactly as written: the body is saved verbatim as a UTF-8 `.ps1` file and executed as that file, so there is no command-line quoting layer, no length limit, and `param()` / `using` on line 1 are legal. ' +
       'Use it over `pwsh` for multi-line or quote-heavy work; pass data in `arguments`, not in the body. ' +
-      'It never escalates: a run denied by the session file sandbox keeps the `.ps1` and returns the exact command to retry with the built-in `pwsh` tool. ' +
+      'It never escalates: on a blocked file access, or any run that did not finish cleanly, the `.ps1` is kept and the result carries the exact command to retry with the built-in `pwsh` tool. ' +
       'Result: stdout, a `[stderr]` section, then status markers; a non-zero exit is a result, not an error.',
     parameters: {
       type: 'object',
@@ -282,12 +291,16 @@ export function apply(ctx) {
         remove(file)
         throw new Error('pwsh_file: the call was cancelled')
       }
-      // 沙箱拒绝（含 runner 自身失败）时保留脚本：内置 pwsh 的提权重跑要靠这个文件。
-      const blocked = result.sandbox?.denied === true || result.sandbox?.runnerFailed === true
-      const kept = args.keep === true || blocked
+      const sandbox = result.sandbox
+      // 执行器自己标出来的沙箱拒绝（含 runner 失败），和脚本里那行 “is denied” 都要认。
+      const denied = sandbox?.denied === true || sandbox?.runnerFailed === true
+      const crashed = result.exitCode !== 0 || (result.signal !== null && result.signal !== undefined) || result.timedOut === true
+      const looksDenied = DENIAL_PATTERN.test(`${streamText(result.stdout)}\n${streamText(result.stderr)}`)
+      // 能照抄重跑的前提是文件还在：没干净跑完、或看着像被拦下，就留着（回收交给 sweep）。
+      const kept = args.keep === true || denied || crashed || looksDenied
       if (!kept) remove(file)
       const text = render(result, file, kept)
-      return { text: blocked ? `${text}\n${handoff(file, command, result.sandbox)}` : text }
+      return { text: denied || looksDenied ? `${text}\n${handoff(file, command, sandbox, denied)}` : text }
     },
   })
 
@@ -298,7 +311,7 @@ export function apply(ctx) {
       order: 106,
       text:
         'Prefer `pwsh_file` for PowerShell: the body runs as a `.ps1` file, so escaping, length, `param()` / `using` are non-issues. Data goes in `arguments`, not the body. Short one-liners can still use `pwsh`. ' +
-        'It never escalates: on a sandbox denial the kept `.ps1` and the exact command are returned so you can retry them with the built-in `pwsh` tool and `sandbox_permissions`.',
+        'It never escalates: on a blocked file access the kept `.ps1` and the exact command are returned, so retry them with the built-in `pwsh` tool and `sandbox_permissions`.',
     })
   }
 }

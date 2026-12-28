@@ -34,8 +34,8 @@ pwsh_file
 
 脚本路径行按需出现，干净成功不占上下文：
 
-- `keep: true`，或写入被沙箱拒（含 runner 自身失败）→ 首行 `[script: <路径> — kept]`，文件留在原地
-- 非零退出 / 超时 / 被信号结束 / 有 stderr → 首行 `[script: <路径>]`（文件已删，给路径只为照着读输出）
+- `keep: true`，或这次没干净跑完（非零退出 / 超时 / 被信号结束 / 沙箱拒绝 / 输出里有被拦下的措辞）→ 首行 `[script: <路径> — kept]`，文件留在原地
+- 只是有 stderr、退出码仍为 0 且没被拦 → 首行 `[script: <路径>]`（文件已删，给路径只为照着读输出）
 - 干净成功且文件已删 → 无路径行
 
 退出码非 0 是结果不是错误，模型自行判断后续。输出过长时给出 spill 文件路径。
@@ -43,8 +43,9 @@ pwsh_file
 ## 边界
 
 - 脚本临时目录：`%TEMP%\dsh-pwsh-file\`；UTF-8 带 BOM，CRLF 换行。默认跑完删除，`keep: true` 保留。
-- 执行走内置 PowerShell 执行器：沙箱模式由会话策略决定，受限模式下写盘会被拒（结果里带 `[sandbox: ...]` 标记）。
-- 本插件不做提权：参数表里没有 `sandbox_permissions` / `justification`（`additionalProperties: false`，老写法会被 schema 校验直接拒掉，不会静默提权），一次调用也不弹审批。
-- 被拒时的出路在结果里给全：末两行说明当前沙箱模式与建议目标，随后一行就是本次执行的完整命令串（`& '<脚本路径>' …; if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }`），脚本文件保留。照它调用内置 `pwsh` 工具并带 `sandbox_permissions`（只比当前宽一级）+ `justification`，走本体那张官方审批卡片；语义与内置工具一致——一次调用一次审批，不缓存、不扩散到后续调用。
+- 执行走内置 PowerShell 执行器，沙箱模式由会话策略决定。实测：受限模式下写工作区外的路径，拒绝通常只是脚本里的一行 `Access to the path '…' is denied.`（PowerShell 非终止错误，脚本继续跑、退出码 0），执行器不会标 `[sandbox: …]`；那个标记是 runner 自身起不来时才出现。
+- 本插件不做提权：参数表里已经没有 `sandbox_permissions` / `justification`，一次调用也不弹审批。老写法传进来会被宿主当作未声明属性丢掉，脚本照旧在会话沙箱内跑（已实测：不报错，也绝不静默提权）。
+- 所以「被沙箱拦下」认两条：执行器的 `sandbox.denied` / `runnerFailed` 标记，以及输出文本里的 `Access to the path …`、`is denied`、`Permission denied`、`拒绝访问` 一类措辞。命中任一条即保留脚本并追加出路。
+- 被拦后的出路在结果里给全：两行说明（当前沙箱模式、建议只往上走一级），随后一行是本次执行的完整命令串（`& '<脚本路径>' …; if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }`）。照它调用内置 `pwsh` 工具并带 `sandbox_permissions` + `justification`，走本体那张官方审批卡片；语义与内置工具一致——一次调用一次审批，不缓存、不扩散到后续调用。
 - 保留下来的脚本靠下次调用清理：每次落盘前扫掉 `%TEMP%\dsh-pwsh-file\` 下超过 24 小时的 `.ps1`。
 - 单次脚本上限 4 MiB；超时默认 300 秒，可传 `timeoutMs`（最大 1800 秒）。
