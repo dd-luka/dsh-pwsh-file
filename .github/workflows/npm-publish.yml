@@ -52,4 +52,4 @@ jobs:
       - name: Publish
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN || secrets.NPM }} # 仅首发用；之后删除该 secret
-        run: npm publish --provenance
+        run: npm publish --provenance --access public # 新包必须显式 --access public，否则 provenance 拒绝生成
