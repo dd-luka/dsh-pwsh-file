@@ -1,0 +1,8 @@
+# dsh-pwsh-file bundle patch: adds the pwsh_file tool to the host.
+#
+# `name` must equal the package.json `name` (the loader resolves the plugin
+# module from the profile's node_modules under that name).
+- insert:
+    - id: dsh-pwsh-file
+      name: dsh-pwsh-file
+      config: {}

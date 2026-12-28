@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "PowerShell script file tool",
+    "description": "Adds the pwsh_file tool: the script body is saved as a UTF-8 .ps1 file and run as a file, so there is no command-line quoting layer or length limit and param() / using stay on their legal first line.",
+    "detail": "docs/DETAIL.md"
+  }
+}
