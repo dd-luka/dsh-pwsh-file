@@ -1,17 +1,15 @@
 name: Publish to npm
 
 # 触发方式二选一：
-#   1) 发 GitHub Release（推荐，带 changelog，发布的是 Release 对应的那个 tag）
-#   2) 手动 Run workflow，填要发的 tag（refs/tags/v0.1.1）
+#   1) 发 GitHub Release（推荐）
+#   2) 手动 Run workflow，填 ref，例如 refs/tags/v0.1.1
 #
-# npm 侧不需要存 token：用 Trusted Publishing（OIDC）。
-# 前提：npm 账号 → Access Tokens → "Publishing with GitHub Actions"
-#       新增一条待生效的记录，三处必须和本文件完全一致：
-#         Owner   : dd-luka
-#         Repository: dsh-pwsh-file
-#         Workflow filename: npm-publish.yml   ← 就是这个文件名，改了就对不上
-#         Tag/branch: v*                      ← Release 触发时 gitRef 是 refs/tags/vX.Y.Z
-#         Run environment: (留空)             ← 本 workflow 没有声明 environment，这里也必须留空
+# 认证走 npm Trusted Publishing（OIDC），不需要长期 token。
+# 唯一例外是「包还不存在」的第一次：npm 的 Trusted Publisher 只能配在已存在的包上，
+# 所以首发要么本地 npm publish 一次，要么在仓库 Secrets 里临时放一个 NPM_TOKEN。
+# 下面的 env 就是这个临时通道：没有 NPM_TOKEN 这个 secret 时它是空字符串，
+# setup-node 不会往 .npmrc 写 token，npm 自动回落到 OIDC。建好包、配好 Trusted Publisher 后，
+# 把这个 secret 删掉即可。
 on:
   release:
     types: [published]
@@ -41,7 +39,8 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 24 # 必须 >=24：自带的 npm 才是 11.x，Trusted Publishing 需要 npm >= 11.5（node 22 只带 npm 10，直接 ENEEDAUTH）
+          node-version: 22 # 自带 npm 11.x，支持 provenance / trusted publishing
+          registry-url: https://registry.npmjs.org/
 
       - name: 核对包名与版本
         run: |
@@ -49,4 +48,6 @@ jobs:
           npm --version
 
       - name: Publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }} # 仅首发用；之后删除该 secret
         run: npm publish --provenance
