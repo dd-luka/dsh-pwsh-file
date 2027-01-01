@@ -36,6 +36,23 @@ const NEXT_WIDER_MODE = { 'read-only': 'workspace-write', 'workspace-write': 'da
 const DENIAL_PATTERN = /access to the path|access is denied|permission denied|operation not permitted|\bEPERM\b|拒绝访问|访问被拒绝/i
 
 /**
+ * 受限沙箱下命令输出里已知由沙箱造成的失败指纹（TLS 客户端拿不到凭证、命名管道 EPERM）。
+ * 只扫 stderr，且只在非 danger-full-access 模式下归因；见 sandboxOutputFingerprints。
+ */
+const RESTRICTED_OUTPUT_FINGERPRINTS = [
+  { pattern: /SEC_E_NO_CREDENTIALS/i, reason: 'TLS credentials unavailable (SEC_E_NO_CREDENTIALS)' },
+  { pattern: /The SSL connection could not be established/i, reason: 'TLS connection could not be established' },
+  { pattern: /\\\\\.\\pipe\\LOCAL\\dotnet_/i, reason: 'named pipe access denied (EPERM)' },
+]
+
+function sandboxOutputFingerprints(stderr, mode) {
+  if (mode !== 'read-only' && mode !== 'workspace-write') return []
+  return RESTRICTED_OUTPUT_FINGERPRINTS
+    .filter(({ pattern }) => pattern.test(stderr))
+    .map(({ reason }) => reason)
+}
+
+/**
  * 沙箱准备/启动阶段抛出的异常（命令尚未运行）：保留脚本并回显重试命令。
  * 锚在行首并允许多行，否则脚本正文或日志里出现 “sandbox:” “windows-acl” 就会被当成没跑起来。
  */
@@ -122,7 +139,7 @@ function handoff(file, command, sandbox, proven, fallbackMode) {
     ? `The ${mode ? `${mode} ` : ''}file sandbox failed before the command could run: this plugin never escalates, so nothing wider was attempted.`
     : proven
       ? `Blocked by ${mode ? `the ${mode} file sandbox` : 'the session file sandbox'}: this plugin never escalates, so nothing wider was attempted.`
-      : 'This plugin never escalates. If the failure above is a blocked file access, the way out is:'
+      : 'This plugin never escalates. If the failure above is caused by the sandbox, the way out is:'
   const target = NEXT_WIDER_MODE[mode ?? '']
   if (target === undefined) {
     return `${lead}\nNo wider file-sandbox mode is available to retry under; inspect the path and permissions. The script is kept at ${file}.`
@@ -138,7 +155,7 @@ function handoff(file, command, sandbox, proven, fallbackMode) {
  * 内置 pwsh 工具同一套结果词汇：stdout、[stderr] 段、然后是状态标记。
  * 脚本路径行只在文件真的保留时给（用户要拿它去重跑或读脚本）；干净成功或文件已删就不占 token。
  */
-function render(result, file, kept) {
+function render(result, file, kept, sandboxNotes = []) {
   const out = streamText(result.stdout)
   const err = streamText(result.stderr)
   let body = out
@@ -155,6 +172,7 @@ function render(result, file, kept) {
   } else if (sandbox?.denied === true) {
     markers.push(ACCESS_DENIED_MARKER(sandbox.mode))
   }
+  markers.push(...sandboxNotes)
   if (result.timedOut === true) markers.push(`[timed out after ${result.timeoutMs}ms]`)
   if (result.signal !== null && result.signal !== undefined) {
     markers.push(`[killed by signal: ${result.signal}]`)
@@ -306,6 +324,8 @@ export function apply(ctx) {
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
           signal: exec.signal,
           dshEnv,
+          // 中文 Windows 上 Python 默认按 cp936 写文件/重定向输出，这里统一把子进程默认值钉成 UTF-8。
+          env: { PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
           ...(policy !== undefined ? { sandboxPolicy: policy } : {}),
         })
         result = await (await ctx.shell.execute(spec)).result()
@@ -351,18 +371,24 @@ export function apply(ctx) {
       const sandbox = result.sandbox
       const sandboxDenied = sandbox?.denied === true
       const runnerFailed = sandbox?.runnerFailed === true
+      const sandboxMode = sandbox?.mode ?? policy?.mode ?? shellDefaultMode
       const crashed = result.exitCode !== 0 || (result.signal !== null && result.signal !== undefined) || result.timedOut === true
       // 只扫 stderr：实测受限沙箱的写拒绝是以 error record 落到 stderr 的（退出码还能是 0），
       // 而 stdout 里出现这些措辞常常只是脚本自己在打印日志，据此建议提权是假警报。
-      const looksDenied = DENIAL_PATTERN.test(streamText(result.stderr))
+      const stderr = streamText(result.stderr)
+      const looksDenied = DENIAL_PATTERN.test(stderr)
+      const fingerprints = sandboxDenied || runnerFailed ? [] : sandboxOutputFingerprints(stderr, sandboxMode)
       // 能照抄重跑的前提是文件还在：没干净跑完、或看着像被拦下，就留着（回收交给 sweep）。
-      const kept = args.keep === true || args.keep === 'true' || sandboxDenied || runnerFailed || crashed || looksDenied
+      const kept = args.keep === true || args.keep === 'true' || sandboxDenied || runnerFailed || crashed || looksDenied || fingerprints.length > 0
       if (!kept) remove(file)
-      const text = render(result, file, kept)
+      const sandboxNotes = fingerprints.length > 0
+        ? [`[sandbox: command output matches a known ${sandboxMode} sandbox restriction (${fingerprints.join('; ')})]`]
+        : []
+      const text = render(result, file, kept, sandboxNotes)
       return {
         text:
-          sandboxDenied || looksDenied
-            ? `${text}\n${handoff(file, command, sandbox, sandboxDenied, policy?.mode ?? shellDefaultMode)}`
+          sandboxDenied || looksDenied || fingerprints.length > 0
+            ? `${text}\n${handoff(file, command, sandbox, sandboxDenied, sandboxMode)}`
             : text,
       }
     },

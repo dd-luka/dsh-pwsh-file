@@ -91,6 +91,7 @@ test('happy path writes BOM file, quotes arguments, and deletes the script witho
   const path = spec.command.match(/^& '([^']+)'/)?.[1]
   assert.ok(path)
   assert.equal(spec.command, `& '${path}' 'a''b' 'C:\\a b'; if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }`)
+  assert.deepEqual(spec.env, { PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' })
   assert.equal(existsSync(path), false)
 })
 
@@ -249,6 +250,82 @@ test('script output denial still appends the built-in pwsh retry handoff', async
   } finally {
     cleanup(file)
   }
+})
+
+test('known TLS and pipe fingerprints under a restricted sandbox get a sandbox marker and handoff', async () => {
+  const cases = [
+    'curl: (35) schannel: AcquireCredentialsHandle failed: SEC_E_NO_CREDENTIALS',
+    'The SSL connection could not be established, see inner exception.',
+    String.raw`Access to the path '\\.\pipe\LOCAL\dotnet_abc' is denied.`,
+  ]
+  for (const stderr of cases) {
+    let file
+    try {
+      const tool = buildTool({
+        mode: 'workspace-write',
+        onExecute: async () =>
+          runResult({ exitCode: 1, stderr, sandbox: { mode: 'workspace-write', denied: false } }),
+      })
+      const out = await tool.execute({ script: 'Write-Output hi' }, sessionExec())
+      file = keptPath(out.text)
+      assert.ok(existsSync(file))
+      assert.match(out.text, /\[sandbox: command output matches a known workspace-write sandbox restriction/)
+      assert.match(out.text, /call the built-in `pwsh` tool with sandbox_permissions="danger-full-access"/)
+    } finally {
+      cleanup(file)
+    }
+  }
+})
+
+test('a known fingerprint under read-only suggests workspace-write', async () => {
+  let file
+  try {
+    const tool = buildTool({
+      mode: 'read-only',
+      onExecute: async () =>
+        runResult({
+          exitCode: 1,
+          stderr: 'The SSL connection could not be established',
+          sandbox: { mode: 'read-only', denied: false },
+        }),
+    })
+    const out = await tool.execute({ script: 'Write-Output hi' }, sessionExec())
+    file = keptPath(out.text)
+    assert.match(out.text, /\[sandbox: command output matches a known read-only sandbox restriction/)
+    assert.match(out.text, /call the built-in `pwsh` tool with sandbox_permissions="workspace-write"/)
+  } finally {
+    cleanup(file)
+  }
+})
+
+test('fingerprints are not attributed to the sandbox under danger-full-access', async () => {
+  let file
+  try {
+    const tool = buildTool({
+      mode: 'danger-full-access',
+      onExecute: async () =>
+        runResult({
+          exitCode: 1,
+          stderr: 'The SSL connection could not be established',
+          sandbox: { mode: 'danger-full-access', denied: false },
+        }),
+    })
+    const out = await tool.execute({ script: 'Write-Output hi' }, sessionExec())
+    file = keptPath(out.text)
+    assert.doesNotMatch(out.text, /\[sandbox:/)
+    assert.doesNotMatch(out.text, /sandbox_permissions/)
+  } finally {
+    cleanup(file)
+  }
+})
+
+test('fingerprint wording in stdout alone is not attributed to the sandbox', async () => {
+  const tool = buildTool({
+    onExecute: async () => runResult({ exitCode: 0, stdout: 'log line: SEC_E_NO_CREDENTIALS' }),
+  })
+  const out = await tool.execute({ script: 'Write-Output hi' }, sessionExec())
+  assert.doesNotMatch(out.text, /\[sandbox:/)
+  assert.doesNotMatch(out.text, /sandbox_permissions/)
 })
 
 // 回归：脚本自己在 stdout 打印一行拒绝措辞（查日志、看别的命令输出）不算沙箱拒绝。

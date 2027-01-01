@@ -50,10 +50,11 @@ GUI：**Plugins** > **Add plugin**，填 npm 包名或仓库地址；本地开�
 | `timeoutMs` | 超时毫秒；默认值和上限由 DSH 的 shell 执行器决定。 |
 | `keep` | 保留 `.ps1` 文件，默认在干净结束后删除。 |
 
-返回 stdout、`[stderr]` 段和状态标记。只有文件确实保留时才显示 `[script: <路径> — kept]`。
+返回 stdout、`[stderr]` 段和状态标记。只有文件确实保留时才显示 `[script: <路径> — kept]`。受限沙箱（`read-only` / `workspace-write`）下，stderr 命中已知沙箱指纹（`SEC_E_NO_CREDENTIALS`、`The SSL connection could not be established`、`\\.\pipe\LOCAL\dotnet_` 管道 EPERM）时，额外追加一行 `[sandbox: …]` 并给出同样的重跑命令。
 
 ## 边界
 
-- 不做提权、不接审批服务。执行仍走 DSH 官方 shell 执行器，沙箱强制、编码前缀、`DSH_*` 环境、超时、输出截断全部沿用内置行为；检测到文件沙箱拒绝或沙箱准备失败时，保留脚本并在结果里回显一条给内置 `pwsh` 带 `sandbox_permissions` 重跑的命令，只升一级，审批仍由 DSH 本体处理。
+- 不做提权、不接审批服务。执行仍走 DSH 官方 shell 执行器，沙箱强制、编码前缀、`DSH_*` 环境、超时、输出截断全部沿用内置行为；检测到文件沙箱拒绝、沙箱准备失败或 stderr 命中已知沙箱输出指纹时，保留脚本并在结果里回显一条给内置 `pwsh` 带 `sandbox_permissions` 重跑的命令，只升一级，审批仍由 DSH 本体处理。
+- 子进程默认 UTF-8：调用 shell 时传 `PYTHONUTF8=1`、`PYTHONIOENCODING=utf-8`，中文 Windows 上 Python 不会把文件或重定向输出按 cp936 落盘；PowerShell 控制台编码由宿主的编码前缀固定为 UTF-8，脚本里显式写的 `encoding=` 不受影响。
 - 机器执行策略是 `AllSigned` / `Signed` 时，以文件形式执行会被拒（内联不受影响），这类机器只能用内置 `pwsh`。
 - 插件自包含：不读写宿主记忆条目或 `AGENTS.md`，给模型的说明随工具注册发布。完整执行链、返回格式与更多边界见 [docs/DETAIL.md](docs/DETAIL.md)。
