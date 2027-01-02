@@ -38,14 +38,21 @@ function buildTool({ mode = 'workspace-write', onExecute } = {}) {
   return tool
 }
 
-function runResult({ stdout = '', stderr = '', exitCode = 0, sandbox = { mode: 'workspace-write', denied: false } } = {}) {
+function runResult({
+  stdout = '',
+  stderr = '',
+  exitCode = 0,
+  sandbox = { mode: 'workspace-write', denied: false },
+  timedOut = false,
+  timeoutMs = 30000,
+} = {}) {
   return {
     result: async () => ({
       exitCode,
       signal: null,
-      timedOut: false,
+      timedOut,
       aborted: false,
-      timeoutMs: 30000,
+      timeoutMs,
       stdout: { text: stdout, truncated: false },
       stderr: { text: stderr, truncated: false },
       sandbox,
@@ -70,12 +77,59 @@ test('schema requires script and description explicitly names the script argumen
   assert.match(tool.parameters.properties.script.description, /^Required\./)
 })
 
-test('missing script reports how to pass the body when command was supplied', async () => {
+test('missing script fails when neither script nor command is supplied', async () => {
   const tool = buildTool({ onExecute: async () => runResult() })
   await assert.rejects(
-    tool.execute({ command: 'Write-Output hi' }, sessionExec()),
-    /pwsh_file: `script` is required and must be a non-empty PowerShell body \(got `command`; pass the PowerShell body in `script`\)/,
+    tool.execute({}, sessionExec()),
+    /pwsh_file: `script` is required and must be a non-empty PowerShell body \(or pass `command` as an alias\)/,
   )
+})
+
+test('command is accepted as an alias when script is missing', async () => {
+  let file
+  try {
+    const tool = buildTool({ onExecute: async () => runResult({ stdout: 'ok' }) })
+    const out = await tool.execute({ command: 'Write-Output hi', keep: true }, sessionExec())
+    file = keptPath(out.text)
+    assert.equal(readFileSync(file, 'utf8'), '\ufeffWrite-Output hi')
+  } finally {
+    cleanup(file)
+  }
+})
+
+test('script takes precedence over command when both are supplied', async () => {
+  let file
+  try {
+    const tool = buildTool({ onExecute: async () => runResult() })
+    const out = await tool.execute(
+      { script: 'Write-Output from-script', command: 'Write-Output from-command', keep: true },
+      sessionExec(),
+    )
+    file = keptPath(out.text)
+    assert.equal(readFileSync(file, 'utf8'), '\ufeffWrite-Output from-script')
+  } finally {
+    cleanup(file)
+  }
+})
+
+test('timeout marker tells the model how to raise the limit', async () => {
+  let file
+  try {
+    const tool = buildTool({
+      onExecute: async () => runResult({ exitCode: 1, timedOut: true, timeoutMs: 120000 }),
+    })
+    const out = await tool.execute({ script: 'Start-Sleep 999' }, sessionExec())
+    file = keptPath(out.text)
+    assert.match(out.text, /\[timed out after 120000ms — pass a larger timeoutMs to avoid this\]/)
+  } finally {
+    cleanup(file)
+  }
+})
+
+test('timeoutMs schema documents the default and kill behavior', () => {
+  const tool = buildTool({ onExecute: async () => runResult() })
+  assert.match(tool.parameters.properties.timeoutMs.description, /120000/)
+  assert.match(tool.parameters.properties.timeoutMs.description, /killed/)
 })
 
 test('happy path writes BOM file, quotes arguments, and deletes the script without keep', async () => {
@@ -252,13 +306,13 @@ test('script output denial still appends the built-in pwsh retry handoff', async
   }
 })
 
-test('known TLS and pipe fingerprints under a restricted sandbox get a sandbox marker and handoff', async () => {
+test('known TLS and pipe fingerprints under a restricted sandbox get a marker and hint without escalation', async () => {
   const cases = [
-    'curl: (35) schannel: AcquireCredentialsHandle failed: SEC_E_NO_CREDENTIALS',
-    'The SSL connection could not be established, see inner exception.',
-    String.raw`Access to the path '\\.\pipe\LOCAL\dotnet_abc' is denied.`,
+    { stderr: 'curl: (35) schannel: AcquireCredentialsHandle failed: SEC_E_NO_CREDENTIALS', hint: /http\.sslBackend=openssl/ },
+    { stderr: 'The SSL connection could not be established, see inner exception.', hint: /urllib/ },
+    { stderr: String.raw`Access to the path '\\.\pipe\LOCAL\dotnet_abc' is denied.`, hint: /Avoid piping or redirecting/ },
   ]
-  for (const stderr of cases) {
+  for (const { stderr, hint } of cases) {
     let file
     try {
       const tool = buildTool({
@@ -270,14 +324,16 @@ test('known TLS and pipe fingerprints under a restricted sandbox get a sandbox m
       file = keptPath(out.text)
       assert.ok(existsSync(file))
       assert.match(out.text, /\[sandbox: command output matches a known workspace-write sandbox restriction/)
-      assert.match(out.text, /call the built-in `pwsh` tool with sandbox_permissions="danger-full-access"/)
+      assert.match(out.text, /\[hint: /)
+      assert.match(out.text, hint)
+      assert.doesNotMatch(out.text, /sandbox_permissions/)
     } finally {
       cleanup(file)
     }
   }
 })
 
-test('a known fingerprint under read-only suggests workspace-write', async () => {
+test('a known fingerprint under read-only gets a hint without escalation', async () => {
   let file
   try {
     const tool = buildTool({
@@ -292,7 +348,53 @@ test('a known fingerprint under read-only suggests workspace-write', async () =>
     const out = await tool.execute({ script: 'Write-Output hi' }, sessionExec())
     file = keptPath(out.text)
     assert.match(out.text, /\[sandbox: command output matches a known read-only sandbox restriction/)
-    assert.match(out.text, /call the built-in `pwsh` tool with sandbox_permissions="workspace-write"/)
+    assert.match(out.text, /\[hint: /)
+    assert.doesNotMatch(out.text, /sandbox_permissions/)
+  } finally {
+    cleanup(file)
+  }
+})
+
+test('pipe fingerprint under danger-full-access is reported as a host restriction', async () => {
+  let file
+  try {
+    const tool = buildTool({
+      mode: 'danger-full-access',
+      onExecute: async () =>
+        runResult({
+          exitCode: 1,
+          stderr: String.raw`Access to the path '\\.\pipe\LOCAL\dotnet_abc' is denied.`,
+          sandbox: { mode: 'danger-full-access', denied: false },
+        }),
+    })
+    const out = await tool.execute({ script: 'Write-Output hi' }, sessionExec())
+    file = keptPath(out.text)
+    assert.match(out.text, /\[host: command output matches a known host restriction \(named pipe access denied \(EPERM\)\)\]/)
+    assert.match(out.text, /\[hint: Avoid piping or redirecting/)
+    assert.doesNotMatch(out.text, /\[sandbox:/)
+    assert.doesNotMatch(out.text, /sandbox_permissions/)
+  } finally {
+    cleanup(file)
+  }
+})
+
+test('git bash signal pipe error is recognized', async () => {
+  let file
+  try {
+    const tool = buildTool({
+      mode: 'workspace-write',
+      onExecute: async () =>
+        runResult({
+          exitCode: 1,
+          stderr: "sh.exe: *** fatal error - couldn't create signal pipe, Win32 error 5",
+          sandbox: { mode: 'workspace-write', denied: false },
+        }),
+    })
+    const out = await tool.execute({ script: 'git credential fill' }, sessionExec())
+    file = keptPath(out.text)
+    assert.match(out.text, /named pipe access denied \(EPERM\)/)
+    assert.match(out.text, /\[hint: Avoid piping or redirecting/)
+    assert.doesNotMatch(out.text, /sandbox_permissions/)
   } finally {
     cleanup(file)
   }

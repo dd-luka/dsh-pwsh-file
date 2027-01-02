@@ -36,20 +36,34 @@ const NEXT_WIDER_MODE = { 'read-only': 'workspace-write', 'workspace-write': 'da
 const DENIAL_PATTERN = /access to the path|access is denied|permission denied|operation not permitted|\bEPERM\b|拒绝访问|访问被拒绝/i
 
 /**
- * 受限沙箱下命令输出里已知由沙箱造成的失败指纹（TLS 客户端拿不到凭证、命名管道 EPERM）。
- * 只扫 stderr，且只在非 danger-full-access 模式下归因；见 sandboxOutputFingerprints。
+ * 已知由沙箱/宿主机限制造成的输出指纹（TLS 客户端拿不到凭证、命名管道 EPERM）。
+ * 只扫 stderr。TLS 只在受限沙箱下归因；管道 EPERM 在 danger-full-access 下也会出现，按 host 限制归因。
  */
 const RESTRICTED_OUTPUT_FINGERPRINTS = [
-  { pattern: /SEC_E_NO_CREDENTIALS/i, reason: 'TLS credentials unavailable (SEC_E_NO_CREDENTIALS)' },
-  { pattern: /The SSL connection could not be established/i, reason: 'TLS connection could not be established' },
-  { pattern: /\\\\\.\\pipe\\LOCAL\\dotnet_/i, reason: 'named pipe access denied (EPERM)' },
+  {
+    pattern: /SEC_E_NO_CREDENTIALS/i,
+    reason: 'TLS credentials unavailable (SEC_E_NO_CREDENTIALS)',
+    hint: 'Client-side TLS issue, not a file-sandbox denial: try `git -c http.sslBackend=openssl` or Python `urllib` before widening permissions.',
+  },
+  {
+    pattern: /The SSL connection could not be established/i,
+    reason: 'TLS connection could not be established',
+    hint: 'Client-side TLS issue, not a file-sandbox denial: try `git -c http.sslBackend=openssl` or Python `urllib` before widening permissions.',
+  },
+  {
+    pattern: /\\\\\.\\pipe\\LOCAL\\dotnet_|couldn't create signal pipe|create signal pipe, Win32 error 5/i,
+    reason: 'named pipe access denied (EPERM)',
+    hint: 'Avoid piping or redirecting native-command stdout from PowerShell (`2>&1 |`, `> $null`, .NET Process redirection): let the command write a file and read it back.',
+    anyMode: true,
+  },
 ]
 
 function sandboxOutputFingerprints(stderr, mode) {
-  if (mode !== 'read-only' && mode !== 'workspace-write') return []
+  const restricted = mode === 'read-only' || mode === 'workspace-write'
   return RESTRICTED_OUTPUT_FINGERPRINTS
     .filter(({ pattern }) => pattern.test(stderr))
-    .map(({ reason }) => reason)
+    .filter(({ anyMode }) => restricted || anyMode === true)
+    .map(({ reason, hint }) => ({ reason, hint }))
 }
 
 /**
@@ -173,7 +187,7 @@ function render(result, file, kept, sandboxNotes = []) {
     markers.push(ACCESS_DENIED_MARKER(sandbox.mode))
   }
   markers.push(...sandboxNotes)
-  if (result.timedOut === true) markers.push(`[timed out after ${result.timeoutMs}ms]`)
+  if (result.timedOut === true) markers.push(`[timed out after ${result.timeoutMs}ms — pass a larger timeoutMs to avoid this]`)
   if (result.signal !== null && result.signal !== undefined) {
     markers.push(`[killed by signal: ${result.signal}]`)
   } else if (result.exitCode !== 0) {
@@ -206,7 +220,7 @@ export function apply(ctx) {
       'Pass the script body in the `script` argument (not `command`). Prefer over `pwsh` for multi-line or quote-heavy scripts. ' +
       'Never escalates; on a file-sandbox denial or sandbox preparation failure the result returns the exact built-in `pwsh` retry command. ' +
       'Result: stdout, `[stderr]`, status markers; a non-zero exit is a result, not an error. ' +
-      'The exit code is the script\u2019s last native command (stricter than `pwsh`), and `timeoutMs` kills the run instead of promoting it to a background job.',
+      'The exit code is the script\u2019s last native command (stricter than `pwsh`), and `timeoutMs` kills the run instead of promoting it to a background job (the shell default is 120000 ms on this host; pass a larger `timeoutMs` for long runs).',
     parameters: {
       type: 'object',
       properties: {
@@ -229,7 +243,7 @@ export function apply(ctx) {
         },
         timeoutMs: {
           type: 'number',
-          description: 'Milliseconds; shell executor default/cap applies.',
+          description: 'Milliseconds; defaults to the shell executor value (120000 on this host) and is capped by the host. The run is killed on timeout; pass a larger value for long scripts.',
         },
         keep: {
           type: 'boolean',
@@ -249,7 +263,9 @@ export function apply(ctx) {
       render: (_args, value) => [{ type: 'text', text: value.text }],
     },
     presentCall: (args) => {
-      const script = typeof args?.script === 'string' ? args.script : ''
+      const script = typeof args?.script === 'string' && args.script.trim().length > 0
+        ? args.script
+        : typeof args?.command === 'string' ? args.command : ''
       return {
         card: 'generic',
         kind: 'execute',
@@ -259,10 +275,11 @@ export function apply(ctx) {
       }
     },
     async execute(args, exec) {
-      const body = args?.script
+      const body = typeof args?.script === 'string' && args.script.trim().length > 0
+        ? args.script
+        : (typeof args?.command === 'string' ? args.command : undefined)
       if (typeof body !== 'string' || body.trim().length === 0) {
-        const hint = typeof args?.command === 'string' ? ' (got `command`; pass the PowerShell body in `script`)' : ''
-        throw new Error(`pwsh_file: \`script\` is required and must be a non-empty PowerShell body${hint}`)
+        throw new Error('pwsh_file: `script` is required and must be a non-empty PowerShell body (or pass `command` as an alias)')
       }
       const bytes = Buffer.byteLength(body, 'utf8')
       if (bytes > MAX_SCRIPT_BYTES) {
@@ -381,13 +398,18 @@ export function apply(ctx) {
       // 能照抄重跑的前提是文件还在：没干净跑完、或看着像被拦下，就留着（回收交给 sweep）。
       const kept = args.keep === true || args.keep === 'true' || sandboxDenied || runnerFailed || crashed || looksDenied || fingerprints.length > 0
       if (!kept) remove(file)
+      const hostRestriction = sandboxMode === 'danger-full-access'
       const sandboxNotes = fingerprints.length > 0
-        ? [`[sandbox: command output matches a known ${sandboxMode} sandbox restriction (${fingerprints.join('; ')})]`]
+        ? [
+            `[${hostRestriction ? 'host' : 'sandbox'}: command output matches a known ${hostRestriction ? 'host' : `${sandboxMode} sandbox`} restriction (${fingerprints.map(({ reason }) => reason).join('; ')})]`,
+            ...fingerprints.map(({ hint }) => `[hint: ${hint}]`),
+          ]
         : []
       const text = render(result, file, kept, sandboxNotes)
+      const handoffRelevant = (sandboxDenied || looksDenied) && fingerprints.length === 0
       return {
         text:
-          sandboxDenied || looksDenied || fingerprints.length > 0
+          handoffRelevant
             ? `${text}\n${handoff(file, command, sandbox, sandboxDenied, sandboxMode)}`
             : text,
       }
